@@ -76,10 +76,13 @@ def configure(asset, mission, version):
     latent["Value"][2]["Value"] = graph["ObjectName"]
     flow.link(latent["Value"][0], "Value", "scan")
     length = static(array["Array_Length"], widgets)
+    state = add_import(asset, "FSDGameState", "Class", add_import(asset, "/Script/FSD", "Package"))
+    get_state = native(asset, ENGINE, "GameplayStatics", ["GetGameState"])["GetGameState"]
+    rig = member(op("EX_DynamicCast", ClassPtr=state, Target=static(get_state, SELF)), state, "IsOnSpaceRig")
     groups = [
         ("events", *old[:-1]),  # preserve entry points used by the Mod Hub interface
         ("sleep", timer, ret()),
-        ("scan", static(find, SELF, widgets, obj(cls), op("EX_False")),
+        ("scan", flow.branch(rig, "sleep"), static(find, SELF, widgets, obj(cls), op("EX_False")),
          flow.branch(static(math["Less_IntInt"], integer(0), length), "closed"),
          put(index, integer(0))),
         ("loop", flow.branch(static(math["Less_IntInt"], index, length), "clear"),
@@ -105,4 +108,4 @@ def configure(asset, mission, version):
     ])
     finish(asset, graph, flow.assemble(groups), initial,
            ["ArrayProperty", "BoolProperty", "ObjectProperty", "PerkAsset", "MenuItems",
-            "MenuIndex", "MenuRead", "MenuOptions", "MenuItem", *OPTIONS])
+            "MenuIndex", "MenuRead", "MenuOptions", "MenuItem", "IsOnSpaceRig", *OPTIONS])

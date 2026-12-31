@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import diagnostics
 from blueprint import (Flow, add_import, append_property, exported, field, finish,
-                       local, local_value, member, method, native, op, put, put_bool,
+                       local, local_value, member, method, native, obj, op, path_class, integer, put, put_bool,
                        put_object, real, static)
 from graphs import ENGINE, UMG, SELF, fields, load_options, properties
 
@@ -51,6 +51,10 @@ def add_controls(page, settings, mission):
     finish(settings, save, [], len(settings["Imports"]), [*TOGGLES, READY, *SLIDERS, "FloatProperty",
                                                          diagnostics.RESULT, "IntProperty"])
 
+    for name in ("ResupplierLabel", "VampireLabel", "BornReadyLabel"):
+        box = fields(cls)["BornReadyOption"]
+        append_property(cls, name, box, box["PropertyFlags"], PropertyClass=-10)
+    cls["CreateBeforeSerializationDependencies"].append(-10)
     panel = page["Exports"][7]
     slots = properties(panel)["Slots"]["Value"]
     slider = add_import(page, "Slider", "Class", -19)
@@ -109,15 +113,20 @@ def add_controls(page, settings, mission):
     add_row_widget("DiagnosticHeader", 34, 414, 900, "DIAGNOSTICS   /   LAST MISSION ON THIS PC")
     add_row_widget(diagnostics.LABEL, 34, 472, 1000, "No mission recorded yet")
     for opening in (True, False):
-        wire_controls(page, opening)
+        wire_controls(page, opening, mission)
 
 
-def wire_controls(page, opening):
+def wire_controls(page, opening, mission):
     index, fn = exported(page, "HubPageOpened" if opening else "HubPageClosed")
     code = fn["ScriptBytecode"]
     flow = Flow(code)
     check = native(page, UMG, "CheckBox", ["IsChecked", "SetIsChecked"])
     slider = native(page, UMG, "Slider", ["GetValue", "SetValue"])
+    widget = native(page, UMG, "Widget", ["SetIsEnabled", "SetToolTipText", "SetRenderOpacity"])
+    state_class = add_import(page, "FSDGameState", "Class", add_import(page, "/Script/FSD", "Package"))
+    get_state = native(page, ENGINE, "GameplayStatics", ["GetGameState"])["GetGameState"]
+    in_rig = member(op("EX_DynamicCast", ClassPtr=state_class, Target=static(get_state, SELF)),
+                    state_class, "IsOnSpaceRig")
     settings = op("EX_LocalVariable", Variable=field(index, "TeamSettings"))
 
     def control(name):
@@ -127,10 +136,23 @@ def wire_controls(page, opening):
         return member(settings, -26, name)
 
     # Each machine owns its preferences. Only the mission host distributes passives.
-    groups = [("start", code[1], flow.branch(code[2]["BooleanExpression"], "defaults" if opening else "end"),
-               *code[3:6])]
     if opening:
-        groups.append(("load", flow.branch(saved(READY), "defaults")))
+        convert = native(page, ENGINE, "KismetTextLibrary", ["Conv_StringToText"])["Conv_StringToText"]
+        tip = static(convert, op("EX_StringConst", Value="This can only be changed on the Space Rig."))
+        locks = []
+        for perk in ("Resupplier", "Vampire", "BornReady"):
+            option = control(perk + "Option")
+            label = control(perk + "Label")
+            locks.extend((method(option, widget["SetIsEnabled"], op("EX_False")),
+                          method(option, widget["SetToolTipText"], tip),
+                          method(label, widget["SetRenderOpacity"], real(0.45)),
+                          method(label, widget["SetToolTipText"], tip)))
+        groups = [
+            ("start", flow.branch(in_rig, "lock"), flow.jump("settings")),
+            ("lock", *locks),
+            ("settings", code[1], flow.branch(code[2]["BooleanExpression"], "defaults"), *code[3:6],
+             flow.branch(saved(READY), "defaults")),
+        ]
         for name in TOGGLES:
             groups.append((name, method(control(name), check["SetIsChecked"], saved(name))))
         for name in SLIDERS:
@@ -140,13 +162,20 @@ def wire_controls(page, opening):
         ])])
         groups.extend(diagnostics.show(page, index, fn, flow))
     else:
+        groups = [("start", put_object(settings, op("EX_DynamicCast", ClassPtr=-26, Target=load_options(page))),
+                   flow.branch(code[2]["BooleanExpression"], "create"), flow.jump("perks")),
+                  ("create", code[1], flow.branch(code[2]["BooleanExpression"], "end")),
+                  ("perks", flow.branch(in_rig, "layout_options"), *code[3:6]),
+                  ("layout_options",)]
         for name in TOGGLES:
             groups.append((name, put_bool(saved(name), method(control(name), check["IsChecked"]))))
         for name in SLIDERS:
             groups.append((name, put(saved(name), method(control(name), slider["GetValue"]), field(-26, name))))
         groups.append(("save", put_bool(saved(READY), op("EX_True")), code[6]))
+        groups.extend(refresh_hud(page, fn, index, flow, settings, mission))
     groups.append(("end", *code[-2:]))
-    finish(page, fn, flow.assemble(groups), 24, [READY, *TOGGLES, *SLIDERS, diagnostics.RESULT, "LastMission"])
+    finish(page, fn, flow.assemble(groups), 24, [READY, *TOGGLES, *SLIDERS, diagnostics.RESULT, "LastMission",
+                                                  "IsOnSpaceRig", "VisibleStatus", "VisibleStatusWidget", "ArrayProperty"])
 
 
 def layout_status(status):
@@ -165,20 +194,53 @@ def apply_layout(flow, start, after):
     settings = local(flow.graph, 1, "LocalLayout", -68)
     values = {name: local_value(flow.graph, name, fields(flow.graph)["DashSecondsLeft"]) for name in SLIDERS}
     flow.names.extend(["LocalLayout", READY, *SLIDERS, *TOGGLES])
+    valid = native(asset, ENGINE, "KismetSystemLibrary", ["IsValid"])["IsValid"]
+    setup, render = layout_steps(asset, widget, settings, -68, values, flow)
+    flow.blocks[start].extend([
+        put_object(settings, op("EX_DynamicCast", ClassPtr=-68, Target=load_options(asset))),
+        *setup[:4], flow.branch(static(valid, settings), "layout"),
+        flow.branch(member(settings, -68, READY), "layout"), *setup[4:], flow.jump("layout")])
+    flow.extra.append(("layout", *render, flow.jump(after)))
+
+
+def refresh_hud(page, fn, index, flow, settings, mission):
+    template = fields(mission["Exports"][0])
+    umg = add_import(page, UMG, "Package")
+    user_widget = add_import(page, "UserWidget", "Class", umg)
+    status = path_class(page, "/Game/DRGDashTrace/WBP_PerkStatus", "WBP_PerkStatus_C",
+                        "WidgetBlueprintGeneratedClass", UMG)
+    widgets = append_property(fn, "VisibleStatus", template["MissionPerkWidgets"], "CPF_None")
+    widgets["Inner"].update(Name="VisibleStatus", PropertyClass=user_widget)
+    result = op("EX_LocalVariable", Variable=field(index, "VisibleStatus"))
+    widget = local(fn, index, "VisibleStatusWidget", user_widget)
+    values = {}
+    for name in SLIDERS:
+        append_property(fn, name, template["DashSecondsLeft"], "CPF_None")
+        values[name] = op("EX_LocalVariable", Variable=field(index, name))
+    find = native(page, UMG, "WidgetBlueprintLibrary", ["GetAllWidgetsOfClass"])["GetAllWidgetsOfClass"]
+    array = native(page, ENGINE, "KismetArrayLibrary", ["Array_IsValidIndex", "Array_Get"])
+    valid = native(page, ENGINE, "KismetSystemLibrary", ["IsValid"])["IsValid"]
+    setup, render = layout_steps(page, widget, settings, -26, values, flow)
+    return [("refresh", static(find, SELF, result, obj(status), op("EX_True")),
+             flow.branch(static(array["Array_IsValidIndex"], result, integer(0)), "end"),
+             static(array["Array_Get"], result, integer(0), widget),
+             flow.branch(static(valid, widget), "end"), *setup, *render)]
+
+
+def layout_steps(asset, widget, settings, settings_class, values, flow):
     math = native(asset, ENGINE, "KismetMathLibrary",
                   ["MakeVector2D", "FClamp", "SelectFloat", "Add_FloatFloat", "Multiply_FloatFloat",
                    "Abs", "DegSin", "DegCos"])
     layout = native(asset, UMG, "UserWidget",
                     ["SetAnchorsInViewport", "SetAlignmentInViewport", "SetDesiredSizeInViewport"])
     render = native(asset, UMG, "Widget", ["SetRenderScale", "SetRenderTransformAngle"])
-    valid = native(asset, ENGINE, "KismetSystemLibrary", ["IsValid"])["IsValid"]
     anchors = add_import(asset, "Anchors", "ScriptStruct", add_import(asset, "/Script/Slate", "Package"))
 
     def vector(x, y):
         return static(math["MakeVector2D"], x, y)
 
     def saved(name):
-        return member(settings, -68, name)
+        return member(settings, settings_class, name)
 
     def choose(flag, on, off):
         return static(math["SelectFloat"], on, off, saved(flag))
@@ -188,15 +250,12 @@ def apply_layout(flow, start, after):
         return static(math["Add_FloatFloat"], product, real(offset))
 
     setup = [put(values["HudX"], real(1)), put(values["HudY"], real(0.5)),
-             put(values["HudSize"], real(0.5)), put(values["HudAngle"], real(0.5)),
-             put_object(settings, op("EX_DynamicCast", ClassPtr=-68, Target=load_options(asset))),
-             flow.branch(static(valid, settings), "layout"), flow.branch(saved(READY), "layout")]
+             put(values["HudSize"], real(0.5)), put(values["HudAngle"], real(0.5))]
     for name, target in values.items():
         value = static(math["FClamp"], saved(name), real(0), real(1))
         if name in ("HudX", "HudY"):
             value = choose("CustomPosition", value, choose("TopLeft", real(0), target))
         setup.append(put(target, value))
-    flow.blocks[start].extend([*setup, flow.jump("layout")])
     point = vector(values["HudX"], values["HudY"])
     anchor = op("EX_StructConst", Struct=anchors, StructSize=16, Value=[point, point])
     scale = scaled("HudSize", 1, 0.5)
@@ -216,9 +275,9 @@ def apply_layout(flow, start, after):
         return add(real(0.5), mul(add(values[axis], real(-0.5)), add(extent, real(24 / width))))
 
     pivot = vector(alignment("HudX", 208, 68), alignment("HudY", 68, 208))
-    flow.extra.append(("layout",
+    return setup, [
                 method(widget, layout["SetDesiredSizeInViewport"], vector(real(208), real(68))),
                 method(widget, layout["SetAnchorsInViewport"], anchor),
                 method(widget, layout["SetAlignmentInViewport"], pivot),
                 method(widget, render["SetRenderScale"], vector(scale, scale)),
-                method(widget, render["SetRenderTransformAngle"], angle), flow.jump(after)))
+                method(widget, render["SetRenderTransformAngle"], angle)]

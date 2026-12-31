@@ -1,7 +1,8 @@
 """Mission-only effects. Never write to a character's saved loadout."""
 import diagnostics
+from copy import deepcopy
 from blueprint import (Flow, append_property, exported, finish, instance, integer, local_ref,
-                       local_value, member, method, native, op, put,
+                       local_value, member, method, native, obj, op, path_class, put,
                        put_object, static)
 from graphs import ENGINE, NULL, SELF, UMG, MissionGraph, fields
 from hud import apply_layout
@@ -30,6 +31,15 @@ def cleanup_host(asset, flow):
 def host(asset):
     flow = MissionGraph(asset)
     code = flow.original
+    # Mod Hub discovers actors implementing IHubMod in each world.
+    hub_actor = path_class(asset, "/Game/DRGDashTrace/InitSpacerig", "InitSpacerig_C")
+    spawn = deepcopy(code[159]["AssignmentExpression"]["Target"])
+    spawn["Parameters"][1] = obj(hub_actor)
+    spawn["Parameters"][-1] = NULL
+    transform = spawn["Parameters"][2]
+    finish_spawn = native(asset, ENGINE, "GameplayStatics", ["FinishSpawningActor"])["FinishSpawningActor"]
+    actor = local_ref("ScannedActor")
+    flow.insert(145, put_object(actor, spawn), static(finish_spawn, actor, transform), put_object(actor, NULL))
     player = native(asset, ENGINE, "GameplayStatics", ["GetPlayerCharacter"])["GetPlayerCharacter"]
     flow.replace(4, put_object(code[4]["VariableExpression"], static(player, SELF, integer(0))))
     # The player may already be using their native Iron Will slot.

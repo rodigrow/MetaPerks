@@ -11,7 +11,7 @@ import hud
 import mission
 import spacerig
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 BASE_HASH = "99f192f76d04f8c5fd69d9d846534e19f5710e584c4a4c42939ea1d78d17bddb"
 ROOT = Path(__file__).resolve().parent
 
@@ -29,8 +29,12 @@ def generate():
 
 
 def run(*args):
-    return subprocess.run([str(x) for x in args], stdout=subprocess.PIPE,
-                          check=True, timeout=45).stdout
+    result = subprocess.run([str(x) for x in args], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False, timeout=45)
+    if result.returncode:
+        raise RuntimeError("{} exited {}\n{}".format(
+            args[0], result.returncode, result.stderr.decode("utf-8", "replace")[-4000:]))
+    return result.stdout
 
 
 def build(args):
